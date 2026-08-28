@@ -1,0 +1,6 @@
+node_modules
+.env
+uploads/gallery/*
+uploads/blog/*
+!uploads/gallery/.gitkeep
+!uploads/blog/.gitkeep
