@@ -1,22 +1,21 @@
 const slugify = require("slugify");
 const Blog = require("../models/Blog");
-const cloudinary = require("../config/cloudinary");
+const { destroyMedia, discardUploads } = require("../utils/media");
+const { MAX_BLOG_MEDIA } = require("../middleware/upload");
 
 const MAX_BLOGS = Number(process.env.MAX_BLOG_POSTS) || 6;
 
-// Best-effort cleanup - never let a Cloudinary hiccup break the request
-const destroyImage = (publicId) => {
-  if (!publicId) return;
-  cloudinary.uploader.destroy(publicId).catch((err) => {
-    console.error("Cloudinary destroy failed:", err.message);
-  });
-};
+const toMedia = (files = []) =>
+  files.map((f) => ({
+    url: f.path,
+    publicId: f.filename,
+    type: f.mediaType,
+  }));
 
 const makeUniqueSlug = async (title, ignoreId = null) => {
   const base = slugify(title, { lower: true, strict: true });
   let slug = base;
   let i = 1;
-  // eslint-disable-next-line no-await-in-loop
   while (await Blog.findOne({ slug, _id: { $ne: ignoreId } })) {
     slug = `${base}-${i++}`;
   }
@@ -36,25 +35,27 @@ const getBlogBySlug = async (req, res) => {
   res.json(blog);
 };
 
-// POST /api/blogs (multipart/form-data: image, title, category, excerpt, content, date?)
+// POST /api/blogs (multipart/form-data: image, media[]?, title, category, excerpt, content, date?)
 const createBlog = async (req, res) => {
   try {
     const count = await Blog.countDocuments();
     if (count >= MAX_BLOGS) {
-      if (req.file) destroyImage(req.file.filename);
+      discardUploads(req);
       return res.status(400).json({
         message: `Blog is full. Maximum of ${MAX_BLOGS} posts allowed - delete one first.`,
       });
     }
 
-    const { title, category, excerpt, content, date } = req.body;
+    const { title, category, excerpt, content, date } = req.body || {};
     if (!title || !category || !excerpt || !content) {
-      if (req.file) destroyImage(req.file.filename);
+      discardUploads(req);
       return res.status(400).json({
         message: "title, category, excerpt and content are all required.",
       });
     }
-    if (!req.file) {
+    const cover = req.files?.image?.[0];
+    if (!cover) {
+      discardUploads(req);
       return res.status(400).json({ message: "A cover image is required." });
     }
 
@@ -67,27 +68,41 @@ const createBlog = async (req, res) => {
       excerpt,
       content,
       date,
-      image: req.file.path, // Cloudinary secure_url
-      imagePublicId: req.file.filename, // Cloudinary public_id
+      image: cover.path, // Cloudinary secure_url
+      imagePublicId: cover.filename, // Cloudinary public_id
+      media: toMedia(req.files.media),
     });
 
     res.status(201).json(blog);
   } catch (err) {
-    if (req.file) destroyImage(req.file.filename);
+    discardUploads(req);
     res.status(400).json({ message: err.message });
   }
 };
 
-// PUT /api/blogs/:id
+// PUT /api/blogs/:id  (same fields, all optional, plus removeMedia[]: media _ids)
+// New "media" files are added to the existing ones
 const updateBlog = async (req, res) => {
   try {
     const blog = await Blog.findById(req.params.id);
     if (!blog) {
-      if (req.file) destroyImage(req.file.filename);
+      discardUploads(req);
       return res.status(404).json({ message: "Blog post not found." });
     }
 
-    const { title, category, excerpt, content, date } = req.body;
+    const { title, category, excerpt, content, date } = req.body || {};
+
+    const removeIds = [req.body?.removeMedia ?? []].flat();
+    const removed = blog.media.filter((m) => removeIds.includes(m.id));
+    const kept = blog.media.filter((m) => !removeIds.includes(m.id));
+    const added = toMedia(req.files?.media);
+
+    if (kept.length + added.length > MAX_BLOG_MEDIA) {
+      discardUploads(req);
+      return res.status(400).json({
+        message: `A post can have at most ${MAX_BLOG_MEDIA} media files.`,
+      });
+    }
 
     if (title && title !== blog.title) {
       blog.title = title;
@@ -97,17 +112,23 @@ const updateBlog = async (req, res) => {
     if (excerpt) blog.excerpt = excerpt;
     if (content) blog.content = content;
     if (date) blog.date = date;
+    blog.media = [...kept, ...added];
 
-    if (req.file) {
-      destroyImage(blog.imagePublicId);
-      blog.image = req.file.path;
-      blog.imagePublicId = req.file.filename;
+    const oldCoverId = blog.imagePublicId;
+    const cover = req.files?.image?.[0];
+    if (cover) {
+      blog.image = cover.path;
+      blog.imagePublicId = cover.filename;
     }
 
     await blog.save();
+
+    // Delete old files only once the post has saved
+    if (cover) destroyMedia(oldCoverId);
+    removed.forEach((m) => destroyMedia(m.publicId, m.type));
     res.json(blog);
   } catch (err) {
-    if (req.file) destroyImage(req.file.filename);
+    discardUploads(req);
     res.status(400).json({ message: err.message });
   }
 };
@@ -117,10 +138,17 @@ const deleteBlog = async (req, res) => {
   const blog = await Blog.findById(req.params.id);
   if (!blog) return res.status(404).json({ message: "Blog post not found." });
 
-  destroyImage(blog.imagePublicId);
   await blog.deleteOne();
+  destroyMedia(blog.imagePublicId);
+  blog.media.forEach((m) => destroyMedia(m.publicId, m.type));
 
   res.json({ message: "Blog post deleted." });
 };
 
-module.exports = { getBlogs, getBlogBySlug, createBlog, updateBlog, deleteBlog };
+module.exports = {
+  getBlogs,
+  getBlogBySlug,
+  createBlog,
+  updateBlog,
+  deleteBlog,
+};

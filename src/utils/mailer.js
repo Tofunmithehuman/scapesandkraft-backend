@@ -40,7 +40,6 @@ const sendContactEmail = async ({ name, email, message }) => {
   });
 };
 
-// minimal HTML escaping so a submitted message can't inject markup into the email
 function escapeHtml(str = "") {
   return String(str)
     .replace(/&/g, "&amp;")

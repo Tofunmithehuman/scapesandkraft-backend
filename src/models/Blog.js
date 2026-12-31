@@ -1,5 +1,11 @@
 const mongoose = require("mongoose");
 
+const mediaSchema = new mongoose.Schema({
+  url: { type: String, required: true },
+  publicId: { type: String, required: true },
+  type: { type: String, enum: ["image", "video"], required: true },
+});
+
 const blogSchema = new mongoose.Schema(
   {
     title: {
@@ -40,8 +46,8 @@ const blogSchema = new mongoose.Schema(
       type: String, // Cloudinary public_id, needed to delete/replace the asset
       required: true,
     },
+    media: [mediaSchema], // extra images and videos
     date: {
-      // display date, e.g. "Aug 28, 2026" - kept editable/free-text
       type: String,
       default: () =>
         new Date().toLocaleDateString("en-US", {

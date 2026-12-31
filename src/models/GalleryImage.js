@@ -17,6 +17,11 @@ const galleryImageSchema = new mongoose.Schema(
       type: String,
       required: true,
     },
+    mediaType: {
+      type: String,
+      enum: ["image", "video"],
+      default: "image", // existing documents are treated as images
+    },
     order: {
       type: Number,
       default: 0,

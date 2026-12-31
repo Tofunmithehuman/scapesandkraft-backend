@@ -1,13 +1,13 @@
 const jwt = require("jsonwebtoken");
 
-// Protects admin-only routes (create/update/delete). Expects:
-// Authorization: Bearer <token>
 const requireAdmin = (req, res, next) => {
   const header = req.headers.authorization || "";
   const token = header.startsWith("Bearer ") ? header.slice(7) : null;
 
   if (!token) {
-    return res.status(401).json({ message: "Not authorized. No token provided." });
+    return res
+      .status(401)
+      .json({ message: "Not authorized. No token provided." });
   }
 
   try {

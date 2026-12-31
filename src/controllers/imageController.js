@@ -1,15 +1,7 @@
 const GalleryImage = require("../models/GalleryImage");
-const cloudinary = require("../config/cloudinary");
+const { destroyMedia, discardUploads } = require("../utils/media");
 
 const MAX_IMAGES = Number(process.env.MAX_GALLERY_IMAGES) || 10;
-
-// Best-effort cleanup - never let a Cloudinary hiccup break the request
-const destroyImage = (publicId) => {
-  if (!publicId) return;
-  cloudinary.uploader.destroy(publicId).catch((err) => {
-    console.error("Cloudinary destroy failed:", err.message);
-  });
-};
 
 // GET /api/images
 const getImages = async (req, res) => {
@@ -22,22 +14,23 @@ const createImage = async (req, res) => {
   try {
     const count = await GalleryImage.countDocuments();
     if (count >= MAX_IMAGES) {
-      if (req.file) destroyImage(req.file.filename);
+      discardUploads(req);
       return res.status(400).json({
         message: `Gallery is full. Maximum of ${MAX_IMAGES} images allowed - delete one first.`,
       });
     }
 
     if (!req.file) {
-      return res.status(400).json({ message: "An image file is required." });
+      return res.status(400).json({ message: "An image or video file is required." });
     }
-    if (!req.body.title) {
-      destroyImage(req.file.filename);
+    if (!req.body?.title) {
+      discardUploads(req);
       return res.status(400).json({ message: "Image title is required." });
     }
 
     const image = await GalleryImage.create({
       title: req.body.title,
+      mediaType: req.file.mediaType,
       imageUrl: req.file.path, // Cloudinary secure_url
       imagePublicId: req.file.filename, // Cloudinary public_id
       order: count,
@@ -45,7 +38,7 @@ const createImage = async (req, res) => {
 
     res.status(201).json(image);
   } catch (err) {
-    if (req.file) destroyImage(req.file.filename);
+    discardUploads(req);
     res.status(400).json({ message: err.message });
   }
 };
@@ -55,22 +48,26 @@ const updateImage = async (req, res) => {
   try {
     const image = await GalleryImage.findById(req.params.id);
     if (!image) {
-      if (req.file) destroyImage(req.file.filename);
+      discardUploads(req);
       return res.status(404).json({ message: "Image not found." });
     }
 
-    if (req.body.title) image.title = req.body.title;
+    if (req.body?.title) image.title = req.body.title;
+
+    const old = { id: image.imagePublicId, type: image.mediaType };
 
     if (req.file) {
-      destroyImage(image.imagePublicId);
       image.imageUrl = req.file.path;
       image.imagePublicId = req.file.filename;
+      image.mediaType = req.file.mediaType;
     }
 
     await image.save();
+    // Delete the old file only once the new one is saved
+    if (req.file) destroyMedia(old.id, old.type);
     res.json(image);
   } catch (err) {
-    if (req.file) destroyImage(req.file.filename);
+    discardUploads(req);
     res.status(400).json({ message: err.message });
   }
 };
@@ -80,7 +77,7 @@ const deleteImage = async (req, res) => {
   const image = await GalleryImage.findById(req.params.id);
   if (!image) return res.status(404).json({ message: "Image not found." });
 
-  destroyImage(image.imagePublicId);
+  destroyMedia(image.imagePublicId, image.mediaType);
   await image.deleteOne();
 
   res.json({ message: "Image deleted." });
@@ -90,15 +87,25 @@ const deleteImage = async (req, res) => {
 const reorderImages = async (req, res) => {
   const { order } = req.body;
   if (!Array.isArray(order)) {
-    return res.status(400).json({ message: "order must be an array of image ids." });
+    return res
+      .status(400)
+      .json({ message: "order must be an array of image ids." });
   }
 
   await Promise.all(
-    order.map((id, index) => GalleryImage.findByIdAndUpdate(id, { order: index })),
+    order.map((id, index) =>
+      GalleryImage.findByIdAndUpdate(id, { order: index }),
+    ),
   );
 
   const images = await GalleryImage.find().sort({ order: 1 });
   res.json(images);
 };
 
-module.exports = { getImages, createImage, updateImage, deleteImage, reorderImages };
+module.exports = {
+  getImages,
+  createImage,
+  updateImage,
+  deleteImage,
+  reorderImages,
+};
