@@ -1,113 +1,56 @@
-const multer = require("multer");
+// Files now go from the browser straight to Cloudinary. These middlewares check
+// what the browser reports back and shape it like multer did (req.file /
+// req.files), so the controllers don't need to change.
 const cloudinary = require("../config/cloudinary");
 
-const IMAGE_MIME = ["image/jpeg", "image/png", "image/webp", "image/gif"];
-const VIDEO_MIME = ["video/mp4", "video/webm", "video/quicktime"];
-const MAX_IMAGE_SIZE = 5 * 1024 * 1024; // 5MB
-const MAX_VIDEO_SIZE = (Number(process.env.MAX_VIDEO_MB) || 100) * 1024 * 1024;
 const MAX_BLOG_MEDIA = Number(process.env.MAX_BLOG_MEDIA) || 10;
-
-const slugifyBase = (name) =>
-  name
-    .replace(/\.[^/.]+$/, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9-_]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 60) || "image";
 
 const badRequest = (message) =>
   Object.assign(new Error(message), { status: 400 });
 
-// Custom multer storage: handles images and videos, each with its own size limit
-const makeStorage = (subfolder) => ({
-  _handleFile(req, file, cb) {
-    const isVideo = VIDEO_MIME.includes(file.mimetype);
-    const mediaType = isVideo ? "video" : "image";
-    const maxSize = isVideo ? MAX_VIDEO_SIZE : MAX_IMAGE_SIZE;
-    let size = 0;
+const toFile = (asset, folder) => {
+  const { publicId, url, version, signature, mediaType } = asset || {};
+  const { cloud_name, api_secret } = cloudinary.config();
 
-    const upload = cloudinary.uploader.upload_stream(
-      {
-        folder: `scapesandkraft/${subfolder}`,
-        public_id: `${slugifyBase(file.originalname)}-${Date.now()}-${Math.round(Math.random() * 1e6)}`,
-        resource_type: mediaType,
-        allowed_formats: isVideo
-          ? ["mp4", "webm", "mov"]
-          : ["jpg", "jpeg", "png", "webp", "gif"],
-        // No incoming transformation for videos: large ones can fail to process
-        ...(!isVideo && {
-          transformation: [{ quality: "auto", fetch_format: "auto" }],
-        }),
-      },
-      (error, result) => {
-        if (error) return cb(badRequest(error.message));
+  // Cloudinary signs every upload response, so a made-up asset fails this check
+  const expected = cloudinary.utils.api_sign_request(
+    { public_id: publicId, version },
+    api_secret,
+  );
+  const valid =
+    signature === expected &&
+    ["image", "video"].includes(mediaType) &&
+    String(publicId).startsWith(`scapesandkraft/${folder}/`) &&
+    String(url).startsWith(
+      `https://res.cloudinary.com/${cloud_name}/${mediaType}/`,
+    ) &&
+    String(url).includes(publicId);
 
-        if (size > maxSize) {
-          cloudinary.uploader
-            .destroy(result.public_id, { resource_type: mediaType })
-            .catch((err) => console.error(err.message));
-          return cb(
-            badRequest(
-              `${file.originalname} is too large. Max ${mediaType} size is ${maxSize / 1024 / 1024}MB.`,
-            ),
-          );
-        }
-
-        cb(null, {
-          path: result.secure_url,
-          filename: result.public_id,
-          size,
-          mediaType,
-        });
-      },
-    );
-
-    file.stream.on("data", (chunk) => (size += chunk.length));
-    file.stream.pipe(upload);
-  },
-
-  // Called by multer to clean up if another part of the same request fails
-  _removeFile(req, file, cb) {
-    cloudinary.uploader
-      .destroy(file.filename, { resource_type: file.mediaType })
-      .then(() => cb(null))
-      .catch(cb);
-  },
-});
-
-const fileFilter = (req, file, cb) => {
-  const isImage = IMAGE_MIME.includes(file.mimetype);
-  const isVideo = VIDEO_MIME.includes(file.mimetype);
-
-  if (!isImage && !isVideo) {
-    return cb(
-      badRequest(
-        "Only JPEG, PNG, WEBP, GIF, MP4, WEBM or MOV files are allowed.",
-      ),
-    );
-  }
-  // The blog cover ("image" on the blog route) stays an image
-  if (isVideo && req.baseUrl === "/api/blogs" && file.fieldname === "image") {
-    return cb(
-      badRequest("The cover must be an image. Send videos as 'media'."),
-    );
-  }
-  cb(null, true);
+  if (!valid) throw badRequest("Invalid upload. Please try the file again.");
+  return { path: url, filename: publicId, mediaType };
 };
 
-const uploadGalleryMedia = multer({
-  storage: makeStorage("gallery"),
-  fileFilter,
-  limits: { fileSize: MAX_VIDEO_SIZE, files: 1 },
-}).single("image");
+const uploadGalleryMedia = (req, res, next) => {
+  if (req.body?.image) req.file = toFile(req.body.image, "gallery");
+  next();
+};
 
-const uploadBlogMedia = multer({
-  storage: makeStorage("blog"),
-  fileFilter,
-  limits: { fileSize: MAX_VIDEO_SIZE, files: MAX_BLOG_MEDIA + 1 },
-}).fields([
-  { name: "image", maxCount: 1 },
-  { name: "media", maxCount: MAX_BLOG_MEDIA },
-]);
+const uploadBlogMedia = (req, res, next) => {
+  const { image, media = [] } = req.body || {};
+  if (!Array.isArray(media) || media.length > MAX_BLOG_MEDIA) {
+    throw badRequest(`A post can have at most ${MAX_BLOG_MEDIA} media files.`);
+  }
+
+  const cover = image ? toFile(image, "blog") : null;
+  if (cover && cover.mediaType !== "image") {
+    throw badRequest("The cover must be an image.");
+  }
+
+  req.files = {
+    image: cover ? [cover] : [],
+    media: media.map((m) => toFile(m, "blog")),
+  };
+  next();
+};
 
 module.exports = { uploadGalleryMedia, uploadBlogMedia, MAX_BLOG_MEDIA };
